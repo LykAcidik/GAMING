@@ -1,0 +1,120 @@
+name: Windows RustDesk (Max Free Spec & Time)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  remote-session:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Record job start time
+        shell: pwsh
+        run: |
+          $startUtc = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          "JOB_START_UTC=$startUtc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Max runtime: 6 hours (stops automatically at 5h 55m so Tailscale logs out cleanly)."
+
+      - name: Install Tailscale
+        shell: pwsh
+        run: |
+          winget install --id Tailscale.Tailscale --exact --source winget --accept-package-agreements --accept-source-agreements --silent
+          if (-not (Test-Path "$env:ProgramFiles\Tailscale\tailscale.exe")) {
+            throw "Tailscale did not install to $env:ProgramFiles\Tailscale\tailscale.exe"
+          }
+          Start-Sleep -Seconds 5
+
+      - name: Connect runner to Tailscale
+        shell: pwsh
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          & $ts up --auth-key="$env:TS_AUTHKEY" --hostname="gh-win-${{ github.run_id }}"
+          if ($LASTEXITCODE -ne 0) {
+            throw "tailscale up failed with exit code $LASTEXITCODE"
+          }
+          Write-Host "Connected. Check your private Tailscale Machines page for 'gh-win-${{ github.run_id }}' to copy its IPv4 address."
+
+      - name: Install runtime and gaming libraries
+        shell: pwsh
+        run: |
+          $packages = @(
+            "Microsoft.VCRedist.2015+.x64",
+            "Microsoft.VCRedist.2015+.x86",
+            "Microsoft.DirectX",
+            "Microsoft.DotNet.DesktopRuntime.10"
+          )
+          foreach ($pkg in $packages) {
+            Write-Host "Installing $pkg..."
+            winget install --id $pkg --exact --source winget --accept-package-agreements --accept-source-agreements --silent
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "Note: $pkg exited with code $LASTEXITCODE (may already be installed or up to date)."
+            }
+          }
+
+      - name: Install and configure RustDesk (Direct IP via Tailscale)
+        shell: pwsh
+        env:
+          RUSTDESK_PASS: ${{ secrets.RUSTDESK_PASSWORD }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $headers = @{
+            "User-Agent" = "GitHub-Actions-Setup"
+            "Authorization" = "Bearer $env:GH_TOKEN"
+          }
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/rustdesk/rustdesk/releases/latest" -Headers $headers
+          $asset = $release.assets | Where-Object { $_.name -match '^rustdesk-.*x86_64\.exe$' -and $_.name -notmatch 'sciter' } | Select-Object -First 1
+          if (-not $asset) {
+            throw "Could not locate an x86_64 .exe asset in the latest official RustDesk release."
+          }
+
+          $installer = "$env:TEMP\$($asset.name)"
+          Write-Host "Downloading $($asset.name)..."
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $installer
+          Start-Process -FilePath $installer -ArgumentList "--silent-install" -Wait
+          Start-Sleep -Seconds 10
+
+          $rd = "$env:ProgramFiles\RustDesk\rustdesk.exe"
+          if (-not (Test-Path $rd)) {
+            throw "RustDesk executable not found at $rd"
+          }
+
+          & $rd --password "$env:RUSTDESK_PASS"
+          & $rd --option direct-server Y
+          & $rd --option direct-access-port 21118
+
+          New-NetFirewallRule -DisplayName "RustDesk Direct IP (Tailscale)" `
+            -Direction Inbound -Protocol TCP -LocalPort 21118 `
+            -RemoteAddress 100.64.0.0/10 -Action Allow -ErrorAction SilentlyContinue | Out-Null
+
+          $svc = Get-Service -Name "RustDesk" -ErrorAction SilentlyContinue
+          if ($svc) {
+            Restart-Service -Name "RustDesk" -Force
+          }
+
+          Write-Host "RustDesk ready. Connect to <Tailscale-IP>:21118 using your RUSTDESK_PASSWORD secret."
+
+      - name: Keep runner alive (max time)
+        shell: pwsh
+        run: |
+          $maxEndUtc = [int64]$env:JOB_START_UTC + (355 * 60)
+          $remaining = $maxEndUtc - [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          if ($remaining -gt 0) {
+            $mins = [math]::Floor($remaining / 60)
+            Write-Host "Keeping runner alive for ~$mins minutes (until 5h 55m total). Cancel the workflow run when done."
+            Start-Sleep -Seconds $remaining
+          }
+
+      - name: Logout Tailscale
+        if: always()
+        shell: pwsh
+        run: |
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          if (Test-Path $ts) {
+            & $ts logout
+          }
