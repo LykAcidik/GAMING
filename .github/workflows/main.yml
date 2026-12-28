@@ -1,4 +1,4 @@
-name: Windows RustDesk (Max Free Spec & Time)
+name: windows-2022 + tailscale + rdp
 
 on:
   workflow_dispatch:
@@ -7,42 +7,136 @@ permissions:
   contents: read
 
 jobs:
-  remote-session:
-    runs-on: windows-latest
+  secure-rdp:
+    runs-on: windows-2022
     timeout-minutes: 360
+
+    defaults:
+      run:
+        shell: powershell
 
     steps:
       - name: Record job start time
-        shell: pwsh
         run: |
           $startUtc = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-          "JOB_START_UTC=$startUtc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "Max runtime: 6 hours (stops automatically at 5h 55m so Tailscale logs out cleanly)."
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "JOB_START_UTC=$startUtc`n")
+
+      - name: Configure Core RDP Settings
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                             -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "UserAuthentication" -Value 1 -Force
+
+          netsh advfirewall firewall delete rule name="RDP-Tailscale" | Out-Null
+          $global:LASTEXITCODE = 0
+
+          netsh advfirewall firewall add rule name="RDP-Tailscale" `
+            dir=in action=allow protocol=TCP localport=3389 remoteip=100.64.0.0/10
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Failed to add RDP-Tailscale firewall rule"
+            exit 1
+          }
+
+          Restart-Service -Name TermService -Force
+          Start-Sleep -Seconds 3
+
+      - name: Create RDP User
+        env:
+          RDP_PASS: ${{ secrets.RUSTDESK_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASS)) {
+            Write-Error "RUSTDESK_PASSWORD secret is empty or missing."
+            exit 1
+          }
+
+          $securePass = ConvertTo-SecureString $env:RDP_PASS -AsPlainText -Force
+          if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires -PasswordNeverExpires | Out-Null
+          } else {
+            Set-LocalUser -Name "RDP" -Password $securePass | Out-Null
+          }
+
+          Add-LocalGroupMember -Group "Administrators" -Member "RDP" -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP" -ErrorAction SilentlyContinue
+
+          if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
+            Write-Error "User creation failed"
+            exit 1
+          }
+          Write-Host "User 'RDP' is ready (password = your RUSTDESK_PASSWORD secret)."
 
       - name: Install Tailscale
-        shell: pwsh
         run: |
-          winget install --id Tailscale.Tailscale --exact --source winget --accept-package-agreements --accept-source-agreements --silent
-          if (-not (Test-Path "$env:ProgramFiles\Tailscale\tailscale.exe")) {
-            throw "Tailscale did not install to $env:ProgramFiles\Tailscale\tailscale.exe"
-          }
-          Start-Sleep -Seconds 5
+          $ProgressPreference = 'SilentlyContinue'
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
 
-      - name: Connect runner to Tailscale
-        shell: pwsh
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath -UseBasicParsing -TimeoutSec 120
+          $proc = Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait -PassThru
+          Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
+
+          if ($proc.ExitCode -ne 0) {
+            Write-Error "Tailscale MSI install failed with exit code $($proc.ExitCode)"
+            exit 1
+          }
+          Start-Sleep -Seconds 3
+
+      - name: Establish Tailscale Connection
         env:
           TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
         run: |
-          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
-          & $ts up --auth-key="$env:TS_AUTHKEY" --hostname="gh-win-${{ github.run_id }}"
-          if ($LASTEXITCODE -ne 0) {
-            throw "tailscale up failed with exit code $LASTEXITCODE"
+          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
+            Write-Error "TAILSCALE_AUTH_KEY secret is empty or missing."
+            exit 1
           }
-          Write-Host "Connected. Check your private Tailscale Machines page for 'gh-win-${{ github.run_id }}' to copy its IPv4 address."
+
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          & $ts up --authkey="$env:TS_AUTHKEY" --hostname="gh-runner-$env:GITHUB_RUN_ID" --unattended
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "tailscale up failed with exit code $LASTEXITCODE. If your key was Single-use, generate a new Reusable + Ephemeral key and update TAILSCALE_AUTH_KEY."
+            exit 1
+          }
+
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 10) {
+            $raw = & $ts ip -4 2>$null | Select-Object -First 1
+            if ($raw) { $tsIP = $raw.Trim() }
+            if (-not $tsIP) { Start-Sleep -Seconds 5 }
+            $retries++
+          }
+
+          if (-not $tsIP) {
+            Write-Error "Tailscale IP not assigned. Exiting."
+            exit 1
+          }
+
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "TAILSCALE_IP=$tsIP`n")
+          Write-Host "Tailscale connected: $tsIP"
+
+      - name: Verify RDP Accessibility
+        run: |
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389 -WarningAction SilentlyContinue
+          if (-not $testResult.TcpTestSucceeded) {
+            $localTest = Test-NetConnection -ComputerName 127.0.0.1 -Port 3389 -WarningAction SilentlyContinue
+            if (-not $localTest.TcpTestSucceeded) {
+              Write-Error "TCP connection to RDP port 3389 failed"
+              exit 1
+            }
+            Write-Host "Self-test to $env:TAILSCALE_IP did not return open, but port 3389 is listening locally."
+          } else {
+            Write-Host "TCP connectivity successful!"
+          }
 
       - name: Install runtime and gaming libraries
-        shell: pwsh
         run: |
+          if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+            Write-Host "winget not available on this runner image; skipping automatic library install."
+            exit 0
+          }
+
           $packages = @(
             "Microsoft.VCRedist.2015+.x64",
             "Microsoft.VCRedist.2015+.x86",
@@ -56,65 +150,49 @@ jobs:
               Write-Host "Note: $pkg exited with code $LASTEXITCODE (may already be installed or up to date)."
             }
           }
+          $global:LASTEXITCODE = 0
 
-      - name: Install and configure RustDesk (Direct IP via Tailscale)
-        shell: pwsh
-        env:
-          RUSTDESK_PASS: ${{ secrets.RUSTDESK_PASSWORD }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $headers = @{
-            "User-Agent" = "GitHub-Actions-Setup"
-            "Authorization" = "Bearer $env:GH_TOKEN"
-          }
-          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/rustdesk/rustdesk/releases/latest" -Headers $headers
-          $asset = $release.assets | Where-Object { $_.name -match '^rustdesk-.*x86_64\.exe$' -and $_.name -notmatch 'sciter' } | Select-Object -First 1
-          if (-not $asset) {
-            throw "Could not locate an x86_64 .exe asset in the latest official RustDesk release."
-          }
-
-          $installer = "$env:TEMP\$($asset.name)"
-          Write-Host "Downloading $($asset.name)..."
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $installer
-          Start-Process -FilePath $installer -ArgumentList "--silent-install" -Wait
-          Start-Sleep -Seconds 10
-
-          $rd = "$env:ProgramFiles\RustDesk\rustdesk.exe"
-          if (-not (Test-Path $rd)) {
-            throw "RustDesk executable not found at $rd"
-          }
-
-          & $rd --password "$env:RUSTDESK_PASS"
-          & $rd --option direct-server Y
-          & $rd --option direct-access-port 21118
-
-          New-NetFirewallRule -DisplayName "RustDesk Direct IP (Tailscale)" `
-            -Direction Inbound -Protocol TCP -LocalPort 21118 `
-            -RemoteAddress 100.64.0.0/10 -Action Allow -ErrorAction SilentlyContinue | Out-Null
-
-          $svc = Get-Service -Name "RustDesk" -ErrorAction SilentlyContinue
-          if ($svc) {
-            Restart-Service -Name "RustDesk" -Force
-          }
-
-          Write-Host "RustDesk ready. Connect to <Tailscale-IP>:21118 using your RUSTDESK_PASSWORD secret."
-
-      - name: Keep runner alive (max time)
-        shell: pwsh
+      - name: Maintain Connection + Watch RDP User
         run: |
           $maxEndUtc = [int64]$env:JOB_START_UTC + (355 * 60)
-          $remaining = $maxEndUtc - [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-          if ($remaining -gt 0) {
-            $mins = [math]::Floor($remaining / 60)
-            Write-Host "Keeping runner alive for ~$mins minutes (until 5h 55m total). Cancel the workflow run when done."
-            Start-Sleep -Seconds $remaining
+
+          Write-Host "`n=== RDP ACCESS ==="
+          Write-Host "Address:  $env:TAILSCALE_IP"
+          Write-Host "Username: RDP"
+          Write-Host "Password: use your RUSTDESK_PASSWORD secret"
+          Write-Host "==================`n"
+
+          # Optional external script disabled by default (inspect in a browser before uncommenting):
+          # $rdpProfile = "C:\Users\RDP"
+          # $startupPath = "$rdpProfile\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
+          # $downloadUrl = "https://gitlab.com/MR.English2008/pcme_rdp/-/raw/main/Downloads.bat"
+          # $downloadPath = "$startupPath\Downloads.bat"
+          # while ($true) {
+          #   if (Test-Path $rdpProfile) {
+          #     if (-not (Test-Path $startupPath)) {
+          #       New-Item -ItemType Directory -Path $startupPath -Force | Out-Null
+          #     }
+          #     Invoke-WebRequest -Uri $downloadUrl -OutFile $downloadPath -UseBasicParsing
+          #     cmd /c $downloadPath
+          #     break
+          #   }
+          #   Start-Sleep -Seconds 30
+          # }
+
+          while ($true) {
+            $remaining = $maxEndUtc - [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+            if ($remaining -le 0) { break }
+            $mins = [math]::Ceiling($remaining / 60)
+            Write-Host "[$(Get-Date -Format 'HH:mm:ss')] RDP Active - $mins minutes remaining (Cancel workflow to stop)"
+            $sleep = [math]::Min([int64]60, [int64]$remaining)
+            Start-Sleep -Seconds $sleep
           }
 
-      - name: Logout Tailscale
+      - name: Disconnect and clean up
         if: always()
-        shell: pwsh
         run: |
           $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
           if (Test-Path $ts) {
-            & $ts logout
+            & $ts logout 2>$null | Out-Null
+            $global:LASTEXITCODE = 0
           }
